@@ -8,9 +8,11 @@ ipad
 
 ## Set it up with your AI assistant
 
-Give your AI coding assistant (Claude Code, Cursor, etc.) this repo's link and say:
+Copy this prompt into your AI coding assistant (Claude Code, Cursor, etc.):
 
-> Set up FieldTime on my iPad using this repo.
+```text
+Clone https://github.com/dipesh-leapfrog/buildwitt-ipad-setup into ~/projects/buildwitt-ipad-setup and follow its AGENTS.md to set up the FieldTime iOS app on my iPad, connected to this Mac by USB cable. Start by running ./install.sh and ipad doctor, then fix each problem it reports, one at a time. Whenever a step needs me (signing in to my Apple ID, a sudo password, tapping Trust or turning on Developer Mode on the iPad, or asking IT for something), stop and tell me exactly what to do. Finish when the app is open on my iPad and ipad status shows it connected to Metro and the backend.
+```
 
 It follows [AGENTS.md](AGENTS.md): checks your Mac, installs what's missing, sets up signing with your Apple ID, and builds the app. It tells you when it needs you to do something only you can do, such as signing in to your Apple ID or tapping **Trust** on the iPad.
 

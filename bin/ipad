@@ -1,0 +1,419 @@
+#!/bin/bash
+# Run the FieldTime dev app on a USB-connected iPad/iPhone, from any folder.
+#
+#   ipad            start Metro if needed and open the installed app
+#   ipad build      rebuild and reinstall (native changes, expired signing)
+#   ipad logs       relaunch the app with native logs in this terminal
+#   ipad status     show the setup: device, USB link, Metro, backend, build
+#   ipad doctor     check every prerequisite and say how to fix what is missing
+#   ipad signing    set up signing with your own Apple account
+#                   [--team TEAMID] [--bundle-id com.you.fieldtime]
+#
+# Project: the FieldTime checkout you are in (worktrees too), else
+# ~/projects/field-time. Override with FIELDTIME_DIR=/path/to/field-time.
+# Device: the first iPhone/iPad on USB. Override with IOS_DEVICE=<udid>.
+#
+# Uses the Mac's Bonjour name (<name>.local) over USB, because office Wi-Fi
+# client isolation stops the device reaching the Mac over Wi-Fi. Nothing is
+# port-forwarded: the device connects straight to the Mac's ports over the
+# USB network link.
+set -euo pipefail
+
+CONFIG_DIR="$HOME/.config/fieldtime-ipad"
+CONFIG_FILE="$CONFIG_DIR/config"
+METRO_PORT=8081
+API_PORT=3000
+
+fail() { echo "ipad: $*" >&2; exit 1; }
+
+find_root() {
+  local root
+  if [ -n "${FIELDTIME_DIR:-}" ]; then
+    root="$FIELDTIME_DIR"
+  else
+    root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    if [ -z "$root" ] || [ ! -f "$root/frontend/app.config.ts" ]; then
+      root="$HOME/projects/field-time"
+    fi
+  fi
+  echo "$root"
+}
+
+ROOT="$(find_root)"
+FRONTEND="$ROOT/frontend"
+MAC_HOST="$(scutil --get LocalHostName).local"
+METRO="$MAC_HOST:$METRO_PORT"
+BUILD_API_URL="http://$MAC_HOST:$API_PORT/api/v1"
+
+# Saved signing settings (from `ipad signing`).
+TEAM_ID=""
+BUNDLE_ID=""
+# shellcheck disable=SC1090
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+pbxproj() { ls "$FRONTEND"/ios/*.xcodeproj/project.pbxproj 2>/dev/null | head -1; }
+app_id() {
+  local p
+  p="$(pbxproj)"
+  [ -n "$p" ] && sed -n 's/.*PRODUCT_BUNDLE_IDENTIFIER = "\{0,1\}\([^";]*\).*/\1/p' "$p" | head -1
+  return 0
+}
+
+metro_running() { curl -s -m 2 "http://localhost:$METRO_PORT/status" | grep -q 'packager-status:running'; }
+
+# Prints "udid<TAB>name<TAB>model<TAB>transport<TAB>tunnel<TAB>devmode<TAB>pairing".
+# With no IOS_DEVICE, picks the first physical iOS device connected by USB.
+device_info() {
+  local json
+  json="$(mktemp)"
+  xcrun devicectl list devices --json-output "$json" >/dev/null 2>&1 || true
+  node -e '
+    const want = process.argv[2];
+    const { devices } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).result;
+    const d = devices.find((x) => want
+      ? x.hardwareProperties?.udid === want
+      : x.hardwareProperties?.reality === "physical" &&
+        x.hardwareProperties?.platform === "iOS" &&
+        x.connectionProperties?.transportType === "wired");
+    if (d) console.log([d.hardwareProperties.udid, d.deviceProperties?.name ?? "?",
+      d.hardwareProperties?.marketingName ?? "?", d.connectionProperties?.transportType ?? "not connected",
+      d.connectionProperties?.tunnelState ?? "?", d.deviceProperties?.developerModeStatus ?? "?",
+      d.connectionProperties?.pairingState ?? "?"].join("\t"));
+  ' "$json" "${IOS_DEVICE:-}" 2>/dev/null || true
+  rm -f "$json"
+}
+
+DEVICE="$(device_info)"
+UDID="$(printf '%s' "$DEVICE" | cut -f1)"
+dev_field() { printf '%s' "$DEVICE" | cut -f"$1"; }
+
+require_project() {
+  [ -f "$FRONTEND/app.config.ts" ] || fail "no FieldTime frontend in $ROOT. Clone it there or set FIELDTIME_DIR."
+  [ -d "$FRONTEND/ios" ] || fail "ios/ is missing in $FRONTEND. Run: cd $FRONTEND && npx expo prebuild -p ios"
+  cd "$FRONTEND"
+}
+
+require_device() {
+  [ -n "$UDID" ] || fail "no iPad found over USB. Plug it in with a data cable, unlock it and tap Trust."
+  [ "$(dev_field 6)" != disabled ] || fail "Developer Mode is off on the device: Settings > Privacy & Security > Developer Mode."
+}
+
+# Newest device build of this app in DerivedData.
+built_app() {
+  local app newest="" newest_t=0 t id
+  id="$(app_id)"
+  for app in "$HOME"/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug-iphoneos/*.app; do
+    [ -f "$app/Info.plist" ] || continue
+    [ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist" 2>/dev/null)" = "$id" ] || continue
+    t="$(stat -f %m "$app")"
+    if [ "$t" -gt "$newest_t" ]; then newest="$app"; newest_t="$t"; fi
+  done
+  echo "$newest"
+}
+
+# Who is listening on a port: "pid command (folder)" or the Docker container.
+listener() {
+  local port=$1 pid cmd cwd
+  pid="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+  [ -n "$pid" ] || { echo "nothing listening"; return; }
+  cmd="$(ps -o command= -p "$pid" | cut -c1-70)"
+  if printf '%s' "$cmd" | grep -qiE 'docker|vpnkit'; then
+    echo "Docker: $(docker ps --filter "publish=$port" --format '{{.Names}} ({{.Image}})' 2>/dev/null | head -1)"
+    return
+  fi
+  cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+  echo "pid $pid, $cmd"
+  echo "             folder: ${cwd:-?}"
+}
+
+# Established connections from the device (USB link-local addresses) to a port.
+device_conns() {
+  netstat -anW -p tcp 2>/dev/null |
+    awk -v p=".$1" '$6=="ESTABLISHED" && substr($4, length($4)-length(p)+1)==p && $5 ~ /^(fe80|169\.254)/' | wc -l | tr -d ' '
+}
+
+http_ok() { [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' "$1" || true)" = 200 ]; }
+usb_link() { ifconfig | awk '/^[a-z]/{i=$1; sub(":","",i)} /inet 169\.254\./{printf "%s%s %s", s, i, $2; s=", "}'; }
+row() { printf '  %-10s %s\n' "$1" "$2"; }
+
+status() {
+  local app ip api branch warp
+  branch="$(git -C "$ROOT" branch --show-current 2>/dev/null || true)"
+  echo "── FieldTime iPad setup ─────────────────────────────"
+  row "Project" "$FRONTEND${branch:+ ($branch)}"
+  row "App ID" "$(app_id || true)"
+  if [ -n "$DEVICE" ]; then
+    row "Device" "$(dev_field 2) – $(dev_field 3)"
+    row "" "$UDID, $(dev_field 4), tunnel $(dev_field 5), developer mode $(dev_field 6)"
+  else
+    row "Device" "none on USB${IOS_DEVICE:+ (IOS_DEVICE=$IOS_DEVICE not found)}"
+  fi
+  row "USB link" "$(usb_link || true) (Mac side; the device reaches $MAC_HOST here)"
+  warp="$(warp-cli status 2>/dev/null | sed -n 's/^Status update: //p' | head -1 || true)"
+  [ -n "$warp" ] && row "WARP" "$warp"
+
+  echo
+  if metro_running; then row "Metro" "running – http://$METRO"; else row "Metro" "not running"; fi
+  row "" "$(listener $METRO_PORT)"
+  row "" "device connections now: $(device_conns $METRO_PORT)"
+
+  echo
+  row "Backend" "$(listener $API_PORT)"
+  if http_ok "$BUILD_API_URL/health"; then
+    row "" "health $BUILD_API_URL/health: OK"
+  else
+    row "" "health $BUILD_API_URL/health: FAILED"
+  fi
+  row "" "device connections now: $(device_conns $API_PORT)"
+
+  echo
+  app="$(built_app)"
+  if [ -n "$app" ]; then
+    ip="$(cat "$app/ip.txt" 2>/dev/null || echo '?')"
+    api="$(grep -o '"API_URL":"[^"]*"' "$app/EXConstants.bundle/app.config" 2>/dev/null | cut -d'"' -f4 || true)"
+    row "Build" "$(stat -f '%Sm' -t '%d %b %H:%M' "$app") – $app"
+    row "" "Metro host: $ip$([ "$ip" = "$MAC_HOST" ] || echo '  ← not this Mac'"'"'s .local name: run ipad build')"
+    row "" "API_URL:    ${api:-?}$([ "$api" = "$BUILD_API_URL" ] || echo '  ← differs from '"$BUILD_API_URL"': run ipad build')"
+  else
+    row "Build" "no device build found – run ipad build"
+  fi
+  echo "─────────────────────────────────────────────────────"
+}
+
+# ---------- doctor ----------
+PASS=0; WARN=0; FAILS=0
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$1"; PASS=$((PASS+1)); }
+warn() { printf '  \033[33m!\033[0m %s\n' "$1"; [ -n "${2:-}" ] && printf '      fix: %s\n' "$2"; WARN=$((WARN+1)); }
+bad()  { printf '  \033[31m✗\033[0m %s\n' "$1"; [ -n "${2:-}" ] && printf '      fix: %s\n' "$2"; FAILS=$((FAILS+1)); }
+
+doctor() {
+  local v xcode_dir team_ids prof exp id warp_settings app
+  echo "Mac"
+  v="$(sw_vers -productVersion)"; ok "macOS $v"
+  xcode_dir="$(xcode-select -p 2>/dev/null || true)"
+  if [ ! -d /Applications/Xcode.app ] && ! ls -d /Applications/Xcode*.app >/dev/null 2>&1; then
+    bad "Xcode is not installed" "install Xcode from the App Store (human step), then open it once"
+  elif [[ "$xcode_dir" != *Xcode*.app* ]]; then
+    bad "command-line tools point at $xcode_dir, not Xcode" "sudo xcode-select -s /Applications/Xcode.app/Contents/Developer (human runs; needs password)"
+  elif ! xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
+    bad "Xcode first-launch setup or licence is pending" "sudo xcodebuild -runFirstLaunch (human runs; needs password)"
+  else
+    ok "$(xcodebuild -version 2>/dev/null | head -1) at $xcode_dir"
+    if xcodebuild -showsdks 2>/dev/null | grep -q -- '-sdk iphoneos'; then
+      ok "iOS SDK installed"
+    else
+      bad "iOS platform is not installed in Xcode" "xcodebuild -downloadPlatform iOS"
+    fi
+  fi
+  if LANG=en_US.UTF-8 pod --version >/dev/null 2>&1; then ok "CocoaPods $(LANG=en_US.UTF-8 pod --version 2>/dev/null)"; else bad "CocoaPods is missing" "brew install cocoapods"; fi
+  if command -v node >/dev/null; then
+    v="$(node -v)"
+    if [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 24 ]; then
+      bad "Node $v (FieldTime uses Node 24)" "nvm install 24 && nvm alias default 24"
+    else ok "Node $v"; fi
+  else bad "Node is missing" "install nvm (https://github.com/nvm-sh/nvm), then nvm install 24"; fi
+  case ":$PATH:" in *":$HOME/.local/bin:"*) ok "~/.local/bin is on PATH" ;; *) warn "~/.local/bin is not on PATH" "add export PATH=\"\$HOME/.local/bin:\$PATH\" to ~/.zshrc" ;; esac
+
+  echo; echo "FieldTime project ($ROOT)"
+  if [ ! -f "$FRONTEND/app.config.ts" ]; then
+    bad "FieldTime is not cloned here" "git clone git@github.com:buildwitt-dev/field-time.git ~/projects/field-time (or set FIELDTIME_DIR)"
+  else
+    ok "frontend found"
+    [ -f "$FRONTEND/.env" ] && ok "frontend/.env exists" || bad "frontend/.env is missing" "cp frontend/.env.example frontend/.env, then ask a teammate for the values"
+    [ -d "$ROOT/packages/validation/dist" ] && ok "@field-time/validation is built" || bad "@field-time/validation is not built" "cd $ROOT && npm run build:validation"
+    [ -d "$FRONTEND/node_modules" ] && ok "frontend dependencies installed" || bad "frontend dependencies are missing" "cd $FRONTEND && npm ci"
+    [ -f "$FRONTEND/GoogleService-Info.plist" ] && ok "GoogleService-Info.plist present" || warn "frontend/GoogleService-Info.plist is missing (push notifications off)" "ask a teammate for it"
+    if [ -d "$FRONTEND/ios" ]; then ok "ios/ native project exists"; else bad "ios/ native project is missing" "cd $FRONTEND && npx expo prebuild -p ios"; fi
+  fi
+
+  echo; echo "Apple signing"
+  team_ids="$(security find-certificate -a -c "Apple Development" -p 2>/dev/null | awk '/BEGIN CERT/{c=""} {c=c $0 "\n"} /END CERT/{printf "%s", c | "openssl x509 -noout -subject"; close("openssl x509 -noout -subject")}' | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' | sort -u | tr '\n' ' ')"
+  if [ -n "$team_ids" ]; then ok "Apple Development certificate for team(s): $team_ids"; else bad "no Apple Development certificate" "human: Xcode > Settings > Accounts > add Apple ID > select team > Manage Certificates > + Apple Development"; fi
+  if [ -n "$TEAM_ID" ] && [ -n "$BUNDLE_ID" ]; then ok "saved signing: team $TEAM_ID, bundle id $BUNDLE_ID"; else bad "signing is not set up for this Mac" "ipad signing"; fi
+  if [ -n "$(pbxproj)" ]; then
+    id="$(app_id)"
+    if [ -n "$BUNDLE_ID" ] && [ "$id" != "$BUNDLE_ID" ]; then warn "ios/ project uses $id, not $BUNDLE_ID (ios/ was regenerated)" "ipad signing (ipad build also re-applies it)"; fi
+    prof="$(grep -l "$TEAM_ID.$id<" "$HOME"/Library/Developer/Xcode/UserData/Provisioning\ Profiles/*.mobileprovision 2>/dev/null | head -1 || true)"
+    if [ -n "$prof" ]; then
+      exp="$(security cms -D -i "$prof" 2>/dev/null | plutil -extract ExpirationDate raw - 2>/dev/null || true)"
+      ok "provisioning profile for $id expires ${exp:-?} (free accounts: 7 days, then ipad build)"
+    fi
+  fi
+
+  echo; echo "Device"
+  if [ -z "$DEVICE" ]; then
+    bad "no iPhone/iPad connected by USB" "human: plug in with a data cable, unlock, tap Trust and enter the passcode"
+  else
+    ok "$(dev_field 2) ($(dev_field 3)), $UDID"
+    [ "$(dev_field 7)" = paired ] && ok "paired with this Mac" || bad "not paired ($(dev_field 7))" "human: unlock the device and tap Trust; or open Xcode > Window > Devices and Simulators"
+    case "$(dev_field 6)" in
+      enabled) ok "Developer Mode on" ;;
+      disabled) bad "Developer Mode off" "human: Settings > Privacy & Security > Developer Mode > On, restart, confirm. If the switch is missing, open Xcode > Window > Devices and Simulators with the device connected first." ;;
+      *) warn "Developer Mode unknown ($(dev_field 6))" ;;
+    esac
+    # The tunnel opens on demand; asking for device details opens it.
+    if xcrun devicectl device info details --device "$UDID" --timeout 30 >/dev/null 2>&1; then
+      ok "Xcode tunnel works"
+    else
+      bad "Xcode tunnel does not open (state: $(dev_field 5))" "see docs/troubleshooting.md: Device stuck on connecting (often WARP)"
+    fi
+    if [ -n "$(pbxproj)" ]; then
+      id="$(app_id)"
+      if xcrun devicectl device info apps --device "$UDID" --bundle-id "$id" 2>/dev/null | grep -q "$id"; then ok "$id is installed"; else warn "$id is not installed on the device" "ipad build"; fi
+    fi
+  fi
+  [ -n "$(usb_link)" ] && ok "USB network link: $(usb_link)" || warn "no USB network link (169.254.x) on the Mac" "replug the cable; unlock the device"
+
+  echo; echo "Network"
+  if command -v warp-cli >/dev/null; then
+    warp_settings="$(warp-cli settings 2>/dev/null || true)"
+    for r in 169.254.0.0/16 fd00::/8; do
+      if printf '%s' "$warp_settings" | grep -q "$r"; then ok "WARP excludes $r"; else bad "WARP does not exclude $r" "ask IT to exclude $r from the WARP split tunnel (see docs/troubleshooting.md), then warp-cli disconnect && warp-cli connect"; fi
+    done
+  else
+    ok "Cloudflare WARP not installed (nothing to check)"
+  fi
+  if http_ok "$BUILD_API_URL/health"; then ok "backend answers at $BUILD_API_URL/health"; else warn "backend not answering at $BUILD_API_URL/health" "start it: cd $ROOT/backend && npm run start:dev (see FieldTime AGENTS.md)"; fi
+  if metro_running; then ok "Metro running on :$METRO_PORT"; else warn "Metro not running (ipad starts it)"; fi
+  app="$(built_app)"
+  if [ -n "$app" ]; then
+    [ "$(cat "$app/ip.txt" 2>/dev/null)" = "$MAC_HOST" ] && ok "build's Metro host is $MAC_HOST" || warn "build's Metro host is $(cat "$app/ip.txt" 2>/dev/null), not $MAC_HOST" "ipad build"
+  fi
+
+  echo; echo "$PASS ok, $WARN warnings, $FAILS problems"
+  [ "$FAILS" -eq 0 ]
+}
+
+# ---------- signing ----------
+detect_team() {
+  security find-certificate -a -c "Apple Development" -p 2>/dev/null |
+    awk '/BEGIN CERT/{c=""} {c=c $0 "\n"} /END CERT/{printf "%s", c | "openssl x509 -noout -subject"; close("openssl x509 -noout -subject")}' |
+    sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' | sort -u
+}
+
+apply_signing() {
+  local p
+  p="$(pbxproj)"
+  [ -n "$p" ] && [ -n "$TEAM_ID" ] && [ -n "$BUNDLE_ID" ] || return 0
+  if grep -q "PRODUCT_BUNDLE_IDENTIFIER = \"\{0,1\}$BUNDLE_ID\"\{0,1\};" "$p" && grep -q "DEVELOPMENT_TEAM = $TEAM_ID;" "$p"; then
+    return 0
+  fi
+  echo "ipad: setting bundle id $BUNDLE_ID and team $TEAM_ID in ios/"
+  sed -i '' -E "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]+;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/" "$p"
+  if grep -q 'DEVELOPMENT_TEAM = ' "$p"; then
+    sed -i '' -E "s/DEVELOPMENT_TEAM = [^;]+;/DEVELOPMENT_TEAM = $TEAM_ID;/" "$p"
+  else
+    awk -v t="$TEAM_ID" '{print} /PRODUCT_BUNDLE_IDENTIFIER = /{match($0,/^[ \t]*/); printf "%sDEVELOPMENT_TEAM = %s;\n", substr($0,1,RLENGTH), t}' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
+  fi
+}
+
+signing() {
+  local team="" bundle="" teams user
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --team) team="${2:-}"; shift 2 ;;
+      --bundle-id) bundle="${2:-}"; shift 2 ;;
+      *) fail "usage: ipad signing [--team TEAMID] [--bundle-id com.you.fieldtime]" ;;
+    esac
+  done
+  if [ -z "$team" ]; then
+    teams="$(detect_team)"
+    [ -n "$teams" ] || fail "no Apple Development certificate. In Xcode: Settings > Accounts > add your Apple ID > Manage Certificates > + Apple Development. Then rerun."
+    [ "$(printf '%s\n' "$teams" | wc -l | tr -d ' ')" = 1 ] || fail "several teams found: $(echo $teams). Rerun with --team <one of them>."
+    team="$teams"
+  fi
+  if [ -z "$bundle" ]; then
+    user="$(id -un | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+    bundle="com.$user.fieldtime"
+  fi
+  mkdir -p "$CONFIG_DIR"
+  printf 'TEAM_ID=%s\nBUNDLE_ID=%s\n' "$team" "$bundle" > "$CONFIG_FILE"
+  TEAM_ID="$team"; BUNDLE_ID="$bundle"
+  echo "ipad: saved team $TEAM_ID and bundle id $BUNDLE_ID in $CONFIG_FILE"
+  [ -n "$(pbxproj)" ] && apply_signing
+  echo "ipad: next run: ipad build"
+}
+
+# Makes the Xcode build write the .local name into ip.txt instead of the Wi-Fi
+# address, so the app icon works too. ios/ is gitignored.
+install_metro_host() {
+  local env_file=ios/.xcode.env.local
+  grep -q 'ipad: metro host' "$env_file" 2>/dev/null && return 0
+  cat >> "$env_file" <<'EOF'
+
+# ipad: metro host
+ipconfig() {
+  if [ "${1:-}" = getifaddr ]; then
+    echo "$(scutil --get LocalHostName).local"
+  else
+    command ipconfig "$@"
+  fi
+}
+export -f ipconfig
+EOF
+}
+
+open_app() {
+  local id
+  id="$(app_id)"
+  xcrun devicectl device process launch --terminate-existing --device "$UDID" "$id" -- -RCT_jsLocation "$METRO" ||
+    fail "could not open $id. If it is not installed, run: ipad build"
+  echo "ipad: opened $id – JS logs show in the Metro terminal; check connections with: ipad status"
+}
+
+case "${1:-run}" in
+  status)
+    status
+    ;;
+  doctor)
+    doctor
+    ;;
+  signing)
+    shift
+    signing "$@"
+    ;;
+  build)
+    require_project
+    require_device
+    apply_signing
+    status
+    install_metro_host
+    export API_URL="$BUILD_API_URL"
+    echo "ipad: building with Metro host $MAC_HOST and API_URL=$API_URL"
+    if metro_running; then
+      exec npm run ios -- --device "$UDID" --no-bundler
+    fi
+    exec npm run ios -- --device "$UDID"
+    ;;
+  run)
+    require_project
+    require_device
+    status
+    if metro_running; then
+      open_app
+    else
+      echo "ipad: starting Metro; the app opens once it is ready"
+      (
+        for _ in $(seq 1 90); do
+          if metro_running; then open_app; exit; fi
+          sleep 2
+        done
+        fail "Metro did not start within 3 minutes"
+      ) &
+      exec npm start
+    fi
+    ;;
+  logs)
+    # Relaunches the app with its native output (NSLog, crashes) in this terminal.
+    # JS console.log output appears in the Metro terminal instead. Ctrl+C stops the app.
+    require_project
+    require_device
+    status
+    metro_running || echo "ipad: warning: Metro is not running. Start it with: ipad"
+    exec xcrun devicectl device process launch --console --terminate-existing --device "$UDID" "$(app_id)" -- -RCT_jsLocation "$METRO"
+    ;;
+  -h|--help|help)
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *) fail "usage: ipad [build|logs|status|doctor|signing|help]" ;;
+esac
